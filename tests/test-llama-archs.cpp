@@ -338,6 +338,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    } else if (arch == LLM_ARCH_G9V3) {
+        // G9v3's 128-dim heads make Q wider than its hidden state.
+        n_embd = 128;
+        n_head = 2;
     }
 
     uint32_t n_head_kv = n_head;
@@ -475,6 +479,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_MINIMAX_M3) {
         // partial rotary: n_rot must not exceed the indexer key length (64)
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
+    } else if (arch == LLM_ARCH_G9V3) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   uint32_t(128));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, uint32_t(128));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   uint32_t(128));
     }
     if (arch == LLM_ARCH_SENSENOVA_U1) {
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SPATIAL, 10000.0f);
@@ -1202,6 +1210,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_BEAM:
+        case LLM_ARCH_G9V3:
         case LLM_ARCH_ERNIE4_5:
         case LLM_ARCH_ERNIE4_5_MOE:
         case LLM_ARCH_HUNYUAN_MOE:
