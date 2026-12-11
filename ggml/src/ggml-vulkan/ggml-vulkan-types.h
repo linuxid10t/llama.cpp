@@ -245,6 +245,9 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 // bindings in the descriptor set layout shared by all pipelines
 #define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
 
+// uniform buffer binding after the storage bindings, written only for pipelines with uniform_b set
+#define UNIFORM_BINDING NUM_DESCRIPTOR_BINDINGS
+
 #define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
 
 #define GGML_VK_GDN_CM_V 64u
@@ -275,6 +278,8 @@ struct vk_pipeline_struct {
     std::atomic<bool> compiled {};
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
+    // parameter 1 is also bound at UNIFORM_BINDING
+    bool uniform_b {};
 
 #if defined(VK_EXT_shader_64bit_indexing)
     bool is_64b_indexing {};
@@ -333,6 +338,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 struct ggml_backend_vk_buffer_type_context {
     std::string name;
     vk_device device;
+    bool repack = false;
 };
 
 struct vk_command_buffer {
@@ -792,6 +798,8 @@ struct vk_device_struct {
     bool multi_add;
     bool shader_int64;
     bool buffer_device_address;
+    // device buffers can also be bound as uniform buffers
+    bool uniform_buffers {};
     bool vulkan_memory_model;
     bool shader_clock;
 
@@ -905,6 +913,11 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+    // q8_0 mat-vec with one row per thread, for small GPUs (Turnip); null when not used
+    vk_pipeline pipeline_mul_mat_vec_q8_0_lean;
+    vk_pipeline pipeline_mul_mat_vec_nc_lean_f16_f32;
+    // [type][0: one column, 1: two columns, 2: one column with B in a uniform buffer], only for repacked weights
+    vk_pipeline pipeline_mul_mat_vec_repack[GGML_TYPE_COUNT][3];
     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_back_f32;
@@ -1115,6 +1128,8 @@ struct vk_device_struct {
     vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
+    // only set where repacked weights are faster, see ggml-vulkan-repack.cpp
+    ggml_backend_buffer_type repack_buffer_type {};
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};

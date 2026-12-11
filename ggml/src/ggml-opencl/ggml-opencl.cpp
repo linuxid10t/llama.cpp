@@ -434,7 +434,8 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
 
     if (strstr(dev_ctx->device_name.c_str(), "Adreno") ||
         strstr(dev_ctx->device_name.c_str(), "Qualcomm") ||
-        strstr(dev_ctx->device_version.c_str(), "Adreno")) {
+        strstr(dev_ctx->device_version.c_str(), "Adreno") ||
+        dev_ctx->device_name.rfind("FD", 0) == 0) {   // Mesa/Freedreno (rusticl) names Adreno devices "FD<chip>"
         dev_ctx->gpu_family = GPU_FAMILY::ADRENO;
 
         // Usually device version contains the detailed device name

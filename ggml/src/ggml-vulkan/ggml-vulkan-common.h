@@ -245,6 +245,24 @@ void ggml_backend_vk_free(ggml_backend_t backend);
 ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size);
 ggml_backend_reg_t ggml_backend_vk_reg();
 
+// repack
+#define VK_REPACK_ROWS 16
+struct vk_repack_layout {
+    uint32_t nblocks;   // blocks per row
+    uint32_t ngroups;   // groups of VK_REPACK_ROWS rows
+    uint32_t nv;        // 16-byte chunks per block
+    bool     d_split;   // block scales stored after the chunks
+    uint32_t d_words;   // 32-bit words of split scales per row
+    size_t   main_bytes;
+    size_t   d_bytes;
+};
+extern ggml_backend_buffer_type_i ggml_backend_vk_repack_buffer_type_interface;
+bool ggml_vk_repack_supported_type(ggml_type type);
+vk_repack_layout ggml_vk_repack_get_layout(ggml_type type, int64_t ncols, int64_t nrows);
+bool ggml_vk_tensor_is_repacked(const ggml_tensor * tensor);
+// true also for a view of a repacked tensor
+bool ggml_vk_tensor_has_repacked_data(const ggml_tensor * tensor);
+
 // comm
 #if !defined(_WIN32)
 void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends);
@@ -331,6 +349,10 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         vk::WriteDescriptorSet write_descriptor_set{ descriptor_set, 0, 0, pipeline->parameter_count, vk::DescriptorType::eStorageBuffer, nullptr, descriptor_buffer_infos.begin() };
         ctx->device->device.updateDescriptorSets({ write_descriptor_set }, {});
         bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
+    }
+    if (pipeline->uniform_b) {
+        vk::WriteDescriptorSet write_uniform{ descriptor_set, UNIFORM_BINDING, 0, 1, vk::DescriptorType::eUniformBuffer, nullptr, descriptor_buffer_infos.begin() + 1 };
+        ctx->device->device.updateDescriptorSets({ write_uniform }, {});
     }
 
     subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));

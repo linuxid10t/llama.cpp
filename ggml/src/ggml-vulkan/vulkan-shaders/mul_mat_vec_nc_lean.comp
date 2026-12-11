@@ -1,0 +1,81 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+
+// Same interface as mul_mat_vec_nc.comp, but one thread computes one row: no cross-thread reduction.
+// For small GPUs where short rows make the reduction cost more than the dot product.
+
+#define FLOAT_TYPE float
+
+layout(local_size_x = 1, local_size_y = 16, local_size_z = 1) in;
+
+#include "mul_mat_vec_iface.glsl"
+
+// volatile stops Mesa ir3 from splitting the vec4 loads into scalar isam
+layout (binding = 0) volatile readonly buffer A_LEAN {A_TYPEV4 a_lean[];};
+layout (binding = 1) volatile readonly buffer B_LEAN {B_TYPEV4 b_lean[];};
+
+layout (push_constant) uniform parameter
+{
+    uint ncols_x;
+    uint nrows_x;
+    uint row_stride_x;
+    uint channel_stride_x;
+    uint channel_stride_y;
+    uint channel_x_divisor;
+    uint ne12;
+    uint b_offset;
+    uint d_offset;
+    uint nb03;
+    uint nb13;
+    uint nb23;
+    uint fusion_flags;
+} p;
+
+void main() {
+    const uint row_x     = gl_GlobalInvocationID.y;
+    const uint channel   = gl_GlobalInvocationID.z;
+    const uint i3        = gl_WorkGroupID.x;
+    const uint channel_x = channel / p.channel_x_divisor;
+    const uint channel_y = channel % p.ne12;
+
+    if (row_x >= p.nrows_x) {
+        return;
+    }
+
+    const uint idst = i3*p.nb23 + channel*p.nrows_x + row_x;
+    const uint ix0  = i3*p.nb03 + channel_x*p.channel_stride_x + row_x*p.row_stride_x;
+    const uint iy0  = i3*p.nb13 + channel_y*p.channel_stride_y;
+
+    FLOAT_TYPE temp = 0.0f;
+
+    if (((p.ncols_x | ix0 | iy0) & 3) == 0) {
+        const uint n4 = p.ncols_x / 4;
+        uint i = 0;
+        // 4 loads of each before the first use, so their latency overlaps
+        for (; i + 4 <= n4; i += 4) {
+            vec4 a[4], b[4];
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                a[j] = vec4(a_lean[ix0/4 + i + j]);
+                b[j] = vec4(b_lean[iy0/4 + i + j]);
+            }
+            temp += dot(a[0], b[0]) + dot(a[1], b[1]) + dot(a[2], b[2]) + dot(a[3], b[3]);
+        }
+        for (; i < n4; ++i) {
+            temp += dot(vec4(a_lean[ix0/4 + i]), vec4(b_lean[iy0/4 + i]));
+        }
+    } else {
+        for (uint col = 0; col < p.ncols_x; ++col) {
+            temp = fma(FLOAT_TYPE(data_a[ix0 + col]), FLOAT_TYPE(data_b[iy0 + col]), temp);
+        }
+    }
+
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+        temp += FLOAT_TYPE(data_fuse0[idst]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+        temp += FLOAT_TYPE(data_fuse1[idst]);
+    }
+    data_d[idst] = temp;
+}

@@ -1,0 +1,312 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// A (repacked, see ggml-vulkan-repack.cpp) x B (f16) for small GPUs where per-lane loads and ALU issue are the limit.
+// One workgroup of 16 threads computes one group of 16 rows, one row per thread, for NC columns of B.
+// Each 32-element sub-block of A is decoded once to f16 and used for all NC columns.
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint NC = 1;
+
+// A is not readonly: this stops Mesa ir3 from splitting the loads into scalar isam.
+layout (binding = 0) buffer A_V4 {uvec4 a_v4[];};
+layout (binding = 0) buffer A_U32 {uint a_u32[];};
+#if defined(B_UNIFORM)
+// one column of B, at most 64 KB (UNIFORM_BINDING in ggml-vulkan)
+layout (binding = 13, std140) uniform B_V4 {uvec4 b_v4[4096];};
+#else
+layout (binding = 1) volatile readonly buffer B_V4 {uvec4 b_v4[];};
+#endif
+layout (binding = 2) writeonly buffer D {float data_d[];};
+layout (binding = 3) readonly buffer Fuse0 {float data_fuse0[];};
+layout (binding = 4) readonly buffer Fuse1 {float data_fuse1[];};
+
+layout (push_constant) uniform parameter {
+    uint nrows;
+    uint nblocks;      // blocks per row
+    uint ncols_b;      // columns of B and D
+    uint stride_b;     // f16 elements between columns of B, multiple of 8
+    uint stride_d;     // elements between columns of D
+    uint d_offset;     // first element of D
+    uint d_u32;        // first u32 of the split scales in A
+    uint fusion_flags;
+    uint col_base;     // first column of this dispatch
+} p;
+
+#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
+#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
+
+#if defined(DATA_A_Q8_0)
+#define NV 2
+#define QK 32
+#elif defined(DATA_A_IQ4_NL)
+#define NV 1
+#define QK 32
+// values of the low and the high nibble of each byte
+shared f16vec2 kvalues2[256];
+#elif defined(DATA_A_Q4_K)
+#define NV 9
+#define QK 256
+#elif defined(DATA_A_Q5_K)
+#define NV 11
+#define QK 256
+#elif defined(DATA_A_Q6_K)
+#define NV 13
+#define QK 256
+#endif
+
+uint lane;
+uint grp;
+
+uvec4 a_chunk(uint b, uint v) {
+    return a_v4[((grp * p.nblocks + b) * NV + v) * 16 + lane];
+}
+
+// f16 scales of blocks b and b + 1, b even
+vec2 a_split_scales(uint b) {
+    return vec2(unpackFloat2x16(a_u32[p.d_u32 + (grp * ((p.nblocks + 1) / 2) + b / 2) * 16 + lane]));
+}
+
+// Bytes 0..3 of w hold k-bit values u at bit pos. Returns 2^e * (1 + u / 2^k) as f16: u is put in the mantissa.
+// lo = (byte 0, byte 1), hi = (byte 2, byte 3)
+void mag4(uint w, uint pos, uint k, uint e, out f16vec2 lo, out f16vec2 hi) {
+    const uint m = ((1u << k) - 1u) << (10 - k);
+    const uint mask = m | (m << 16);
+    const uint bits = ((15 + e) << 10) * 0x10001u;
+    const uint x = ((pos <= 10 - k ? w << (10 - k - pos) : w >> (pos - (10 - k))) & mask) | bits;
+    const uint y = ((w >> (pos + k - 2)) & mask) | bits;
+    const f16vec2 fx = unpackFloat2x16(x);
+    const f16vec2 fy = unpackFloat2x16(y);
+    lo = f16vec2(fx.x, fy.x);
+    hi = f16vec2(fx.y, fy.y);
+}
+
+// decoded values of A: element 2i and 2i+1 in a[i]
+// IQ4_NL decodes a sub-block of 32 values, the other types 16 values at a time to use fewer registers
+#if defined(DATA_A_IQ4_NL)
+f16vec2 a[16];
+#else
+f16vec2 a[8];
+#endif
+
+uint col0;
+
+#if defined(DATA_A_Q8_0) || defined(DATA_A_IQ4_NL)
+// acc += dot((a[o .. o+7] - off) * sc, B[b_elem .. b_elem+15])
+// A is scaled to the real weights before the f16 multiply, so the f16 sums overflow only for very large B
+void acc_half(inout float acc[NC], uint b_elem, uint o, float off, float sc) {
+    const float16_t sc16 = float16_t(sc);
+    const float16_t c16 = float16_t(-off * sc);
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        a[o + i] = a[o + i] * sc16 + c16;
+    }
+    [[unroll]] for (uint c = 0; c < NC; ++c) {
+        // columns past the end read the last column and are not stored, B is bound from column col_base
+        const uint bi = ((min(col0 + c, p.ncols_b - 1) - p.col_base) * p.stride_b + b_elem) / 8;
+        f16vec2 bv[8];
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            const uvec4 u = b_v4[bi + i];
+            bv[4*i + 0] = unpackFloat2x16(u.x);
+            bv[4*i + 1] = unpackFloat2x16(u.y);
+            bv[4*i + 2] = unpackFloat2x16(u.z);
+            bv[4*i + 3] = unpackFloat2x16(u.w);
+        }
+        // f16 sums over 4 products only, then f32
+        float sd = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; i += 2) {
+            const f16vec2 t = a[o + i] * bv[i] + a[o + i + 1] * bv[i + 1];
+            sd += float(t.x + t.y);
+        }
+        acc[c] += sd;
+    }
+}
+#else
+// acc += sc * dot(a[o .. o+7], B[b_elem .. b_elem+15]) - mn * sum(B[b_elem .. b_elem+15])
+// values of A are below 2, so f16 sums over 4 products overflow only for |B| above 8000
+void acc_half(inout float acc[NC], uint b_elem, uint o, float sc, float mn) {
+    [[unroll]] for (uint c = 0; c < NC; ++c) {
+        // columns past the end read the last column and are not stored, B is bound from column col_base
+        const uint bi = ((min(col0 + c, p.ncols_b - 1) - p.col_base) * p.stride_b + b_elem) / 8;
+        f16vec2 bv[8];
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            const uvec4 u = b_v4[bi + i];
+            bv[4*i + 0] = unpackFloat2x16(u.x);
+            bv[4*i + 1] = unpackFloat2x16(u.y);
+            bv[4*i + 2] = unpackFloat2x16(u.z);
+            bv[4*i + 3] = unpackFloat2x16(u.w);
+        }
+        // f16 sums over 4 products only, then f32
+        float sd = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; i += 2) {
+            const f16vec2 t = a[o + i] * bv[i] + a[o + i + 1] * bv[i + 1];
+            sd += float(t.x + t.y);
+        }
+        float v = sc * sd;
+        // mn is almost never 0, but with the branch Mesa ir3 uses 16 instead of 24 registers
+        if (mn != 0.0) {
+            float sb = 0.0;
+            [[unroll]] for (uint i = 0; i < 8; i += 2) {
+                const f16vec2 t = bv[i] + bv[i + 1];
+                sb += float(t.x + t.y);
+            }
+            v -= mn * sb;
+        }
+        acc[c] += v;
+    }
+}
+#endif
+
+void main() {
+    lane = gl_LocalInvocationID.x;
+    grp = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z;
+    const uint row = grp * 16 + lane;
+    col0 = p.col_base + gl_WorkGroupID.y * NC;
+
+    if (p.fusion_flags == 0xffffffffu) {
+        a_u32[0] = 0; // never runs
+    }
+
+#if defined(DATA_A_IQ4_NL)
+    {
+        const float16_t kv[16] = {float16_t(-127), float16_t(-104), float16_t(-83), float16_t(-65), float16_t(-49), float16_t(-35), float16_t(-22), float16_t(-10),
+                                  float16_t(1), float16_t(13), float16_t(25), float16_t(38), float16_t(53), float16_t(69), float16_t(89), float16_t(113)};
+        [[unroll]] for (uint i = 0; i < 16; ++i) {
+            kvalues2[lane * 16 + i] = f16vec2(kv[i], kv[lane]);
+        }
+    }
+    barrier();
+#endif
+
+    if (row >= p.nrows) {
+        return;
+    }
+
+    float acc[NC];
+    [[unroll]] for (uint c = 0; c < NC; ++c) {
+        acc[c] = 0.0;
+    }
+
+#if defined(DATA_A_Q8_0) || defined(DATA_A_IQ4_NL)
+    // two blocks per step: they share one word of scales
+    for (uint b = 0; b < p.nblocks; b += 2) {
+        const vec2 d = a_split_scales(b);
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            if (h == 1 && b + 1 >= p.nblocks) {
+                break;
+            }
+#if defined(DATA_A_Q8_0)
+            const uvec4 q0 = a_chunk(b + h, 0);
+            const uvec4 q1 = a_chunk(b + h, 1);
+            [[unroll]] for (uint hf = 0; hf < 2; ++hf) {
+                // int8 + 128 as unsigned, then 256 + u - 384 is exact in f16
+                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                    mag4((hf == 0 ? q0[i] : q1[i]) ^ 0x80808080u, 0, 8, 8, a[2*i], a[2*i + 1]);
+                }
+                acc_half(acc, (b + h) * QK + 16*hf, 0, 384.0, d[h]);
+            }
+#else
+            const uvec4 q = a_chunk(b + h, 0);
+            // byte j: element j in the low nibble, element j + 16 in the high nibble
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                const uint w = q[i];
+                const f16vec2 e0 = kvalues2[ w        & 0xff];
+                const f16vec2 e1 = kvalues2[(w >>  8) & 0xff];
+                const f16vec2 e2 = kvalues2[(w >> 16) & 0xff];
+                const f16vec2 e3 = kvalues2[ w >> 24];
+                a[2*i]         = f16vec2(e0.x, e1.x);
+                a[2*i + 1]     = f16vec2(e2.x, e3.x);
+                a[8 + 2*i]     = f16vec2(e0.y, e1.y);
+                a[8 + 2*i + 1] = f16vec2(e2.y, e3.y);
+            }
+            acc_half(acc, (b + h) * QK, 0, 0.0, d[h]);
+            acc_half(acc, (b + h) * QK + 16, 8, 0.0, d[h]);
+#endif
+        }
+    }
+#else
+    for (uint b = 0; b < p.nblocks; ++b) {
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+#if defined(DATA_A_Q4_K)
+#define QS_CHUNK 1
+#define QS_RANGE 16.0
+#else
+        // chunks 1-2: qh, bit s of byte l is the high bit of element l of sub-block s
+        const uvec4 qh0 = a_chunk(b, 1);
+        const uvec4 qh1 = a_chunk(b, 2);
+#define QS_CHUNK 3
+#define QS_RANGE 32.0
+#endif
+        // q is decoded as 1 + q / QS_RANGE, so d is multiplied by QS_RANGE
+        const vec2 dm = vec2(unpackFloat2x16(a_u32[p.d_u32 + (grp * p.nblocks + b) * 16 + lane])) * vec2(QS_RANGE, 1.0);
+        // 8 scale bytes, then 8 min bytes
+        const uvec4 scm = a_chunk(b, 0);
+        [[dont_unroll]] for (uint j = 0; j < 4; ++j) {
+            // qs bytes 32j .. 32j+31: low nibbles are sub-block 2j, high nibbles are sub-block 2j+1
+            const uvec4 q0 = a_chunk(b, QS_CHUNK + 2*j);
+            const uvec4 q1 = a_chunk(b, QS_CHUNK + 1 + 2*j);
+            const uint scw = (j < 2 ? scm.x : scm.y) >> (16 * (j & 1));
+            const uint mw  = (j < 2 ? scm.z : scm.w) >> (16 * (j & 1));
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                const uint s = 2*j + h;
+                const float sc = dm.x * float((scw >> (8*h)) & 0xff);
+                const float mn = dm.y * float((mw >> (8*h)) & 0xff) + sc;
+                [[unroll]] for (uint hf = 0; hf < 2; ++hf) {
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        const uint q = hf == 0 ? q0[i] : q1[i];
+#if defined(DATA_A_Q4_K)
+                        mag4(q, 4*h, 4, 0, a[2*i], a[2*i + 1]);
+#else
+                        const uint qh = hf == 0 ? qh0[i] : qh1[i];
+                        mag4(((q >> (4*h)) & 0x0f0f0f0fu) | (((qh >> s) & 0x01010101u) << 4), 0, 5, 0, a[2*i], a[2*i + 1]);
+#endif
+                    }
+                    acc_half(acc, b * QK + 32*s + 16*hf, 0, sc, mn);
+                }
+            }
+        }
+#elif defined(DATA_A_Q6_K)
+        // see ggml-vulkan-repack.cpp: per pair of sub-blocks, two chunks of low 4 bits and one chunk of high 2 bits
+        const float d = a_split_scales(b & ~1u)[b & 1];
+        const uvec4 scw = a_chunk(b, 12);
+        [[dont_unroll]] for (uint pr = 0; pr < 4; ++pr) {
+            const uvec4 lo0 = a_chunk(b, 3*pr);
+            const uvec4 lo1 = a_chunk(b, 3*pr + 1);
+            const uvec4 hb  = a_chunk(b, 3*pr + 2);
+            // int8 scales 4pr .. 4pr + 3
+            const uint sw = scw[pr];
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                const uvec4 lo = h == 0 ? lo0 : lo1;
+                const uvec2 hw = h == 0 ? hb.xy : hb.zw;
+                [[unroll]] for (uint hf = 0; hf < 2; ++hf) {
+                    const float sc = d * float(int(sw << (24 - 16*h - 8*hf)) >> 24);
+                    // elements 16hf + 4i .. 16hf + 4i+3, q is decoded as 1 + q / 64, q - 32 is the real value
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        const uint hi = hw[i & 1] >> (2 * (i >> 1) + 4*hf);
+                        mag4(((lo[i] >> (4*hf)) & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4), 0, 6, 0, a[2*i], a[2*i + 1]);
+                    }
+                    acc_half(acc, b * QK + 64*pr + 32*h + 16*hf, 0, 64.0 * sc, 96.0 * sc);
+                }
+            }
+        }
+#endif
+    }
+#endif
+
+    [[unroll]] for (uint c = 0; c < NC; ++c) {
+        if (col0 + c < p.ncols_b) {
+            float v = acc[c];
+            const uint di = p.d_offset + (col0 + c) * p.stride_d + row;
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                v += data_fuse0[di];
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                v += data_fuse1[di];
+            }
+            data_d[di] = v;
+        }
+    }
+}

@@ -1,0 +1,83 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// q8_0 x f16 mat-vec for small GPUs where per-lane loads and ALU issue are the limit (e.g. Adreno 702).
+// One thread computes one row, so there is no cross-thread reduction.
+// Requires ncols % 64 == 0: two q8_0 blocks are 68 bytes, so each block pair starts 4-byte aligned.
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// A is not readonly and B is volatile: this stops Mesa ir3 from splitting the loads into scalar isam.
+layout (binding = 0) buffer A_WORDS {uint a_words[];};
+layout (binding = 1) volatile readonly buffer B_PACKED {uvec4 b_packed[];};
+
+// two int8 in one int16, scaled by d, times two f16
+// the weights are scaled before the f16 multiply, so the f16 sum overflows only for very large B
+float16_t dot2(const int16_t q, const float16_t d, const f16vec2 b) {
+    return (float16_t((q << int16_t(8)) >> int16_t(8)) * d) * b.x + (float16_t(q >> int16_t(8)) * d) * b.y;
+}
+
+void main() {
+    const uint row = (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+
+    if (p.fusion_flags == 0xffffffffu) {
+        a_words[0] = 0; // never runs
+    }
+    if (row >= p.stride_d) {
+        return;
+    }
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint npairs = p.ncols / 64;
+    uint a_word = (a_offset + row * (p.ncols / QUANT_K)) * 17 / 2;
+    uint b_vec = b_offset / 8;
+
+    float acc = 0.0;
+    for (uint pr = 0; pr < npairs; ++pr) {
+        // one block at a time: fewer live registers, so more waves fit
+        [[unroll]] for (uint blk = 0; blk < 2; ++blk) {
+            // block blk is 17 halves [d, 16 halves of qs] that start at half 17*blk
+            const uint sh = blk;
+            int16_t h[18];
+            [[unroll]] for (uint i = 0; i < 9; ++i) {
+                const i16vec2 v = unpack16(int(a_words[a_word + 8*blk + i]));
+                h[2*i + 0] = v.x;
+                h[2*i + 1] = v.y;
+            }
+
+            f16vec2 b[16];
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                const uvec4 u = b_packed[b_vec + 4*blk + i];
+                b[4*i + 0] = unpackFloat2x16(u.x);
+                b[4*i + 1] = unpackFloat2x16(u.y);
+                b[4*i + 2] = unpackFloat2x16(u.z);
+                b[4*i + 3] = unpackFloat2x16(u.w);
+            }
+
+            // f16 sums over 2 products only, then f32
+            const float16_t d = int16BitsToFloat16(h[sh]);
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                acc += float(dot2(h[sh + 1 + 4*i], d, b[4*i    ])) + float(dot2(h[sh + 2 + 4*i], d, b[4*i + 1]));
+                acc += float(dot2(h[sh + 3 + 4*i], d, b[4*i + 2])) + float(dot2(h[sh + 4 + 4*i], d, b[4*i + 3]));
+            }
+        }
+
+        a_word += 17;
+        b_vec += 8;
+    }
+
+    APPLY_WEIGHT_SCALE(acc, row);
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+        acc += float(data_fuse0[d_offset + row]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+        acc += float(data_fuse1[d_offset + row]);
+    }
+    data_d[d_offset + row] = D_TYPE(acc);
+}
