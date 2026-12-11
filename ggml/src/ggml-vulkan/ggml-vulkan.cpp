@@ -1291,8 +1291,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     } else {
         result.subgroup_size = device->subgroup_size;
     }
-    if (device->driver_id == vk::DriverId::eMesaTurnip && n_rows < 4) {
-        // small workgroups are much faster on Turnip: 32 threads took 1.4 ms where 128 took 5.3 ms
+    if (device->driver_id == vk::DriverId::eMesaTurnip) {
+        // small workgroups are much faster on Turnip: 32 threads took 1.4 ms where 128 took 5.3 ms (decode), 221 ms where 128 took 997 ms (256 rows)
+        // slow prefill FA also trips the msm hangcheck, it resets the GPU when one dispatch runs too long
         result.subgroup_size = 8;
         result.disable_subgroups = true;
     }
