@@ -18197,11 +18197,12 @@ static bool ggml_vk_op_needs_8bit_storage(const ggml_tensor * op) {
         case GGML_OP_GET_ROWS:
             return ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3;
         case GGML_OP_SET_ROWS:
-            return ggml_is_quantized(op->type);
+            // the shaders for the other quant types store 16-bit words
+            return op->type == GGML_TYPE_Q1_0;
         case GGML_OP_CONT:
         case GGML_OP_CPY:
         case GGML_OP_DUP:
-            return src0->type != op->type && (ggml_is_quantized(op->type) || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q2_0);
+            return src0->type != op->type && (op->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q2_0);
         case GGML_OP_CONCAT:
             return ggml_vk_concat_unit_size(op->type) == 1;
         default:

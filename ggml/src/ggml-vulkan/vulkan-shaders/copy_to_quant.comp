@@ -12,10 +12,17 @@ const uint BLOCK_SIZE = 32;
 
 layout (binding = 0) readonly buffer S {S_TYPE data_s[];};
 
+// store 16-bit words where possible, some devices cannot store single bytes
+#if QUANT_K > 1 && defined(A_TYPE_PACKED16)
+#define Q_TYPE A_TYPE_PACKED16
+#else
+#define Q_TYPE A_TYPE
+#endif
+
 #if defined(SET_ROWS)
 #include "generic_binary_head.glsl"
 layout (binding = 1) readonly buffer C {B_TYPE data_i[];};
-layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
+layout (binding = 2) writeonly buffer Q {Q_TYPE data_q[];};
 
 #if B_SIZE == 64
 #define DATA_I_SWIZZLE .x
@@ -25,7 +32,25 @@ layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
 
 #else
 #include "generic_unary_head.glsl"
-layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
+layout (binding = 1) writeonly buffer Q {Q_TYPE data_q[];};
+#endif
+
+#if QUANT_K > 1 && defined(A_TYPE_PACKED16)
+uint qs_word;
+
+// call with j in increasing order, the word is stored at each odd j
+void store_qs(uint dst_idx, uint j, uint x)
+{
+    if ((j & 1u) == 0u) {
+        qs_word = x;
+    } else {
+#if defined(DATA_A_Q8_0)
+        data_q[dst_idx].qs[j / 2] = int16_t(qs_word | (x << 8));
+#else
+        data_q[dst_idx].qs[j / 2] = uint16_t(qs_word | (x << 8));
+#endif
+    }
+}
 #endif
 
 #if defined(DATA_A_Q4_0)
@@ -54,7 +79,7 @@ void quantize(uint dst_idx, uint src_idx)
         const uint xi0 = min(15, int(x0 + 8.5));
         const uint xi1 = min(15, int(x1 + 8.5));
 
-        data_q[dst_idx].qs[j]  = uint8_t(xi0 | (xi1 << 4));
+        store_qs(dst_idx, j, xi0 | (xi1 << 4));
     }
 }
 #endif
@@ -85,7 +110,7 @@ void quantize(uint dst_idx, uint src_idx)
         const uint xi0 = min(15, int(x0 + 0.5));
         const uint xi1 = min(15, int(x1 + 0.5));
 
-        data_q[dst_idx].qs[j]  = uint8_t(xi0 | (xi1 << 4));
+        store_qs(dst_idx, j, xi0 | (xi1 << 4));
     }
 }
 #endif
@@ -117,7 +142,7 @@ void quantize(uint dst_idx, uint src_idx)
         const uint xi0 = min(31, int(x0 + 16.5));
         const uint xi1 = min(31, int(x1 + 16.5));
 
-        data_q[dst_idx].qs[j]  = uint8_t((xi0 & 0xf) | ((xi1 & 0xf) << 4));
+        store_qs(dst_idx, j, (xi0 & 0xf) | ((xi1 & 0xf) << 4));
         qh |= ((xi0 & 0x10u) >> 4) << (j + 0);
         qh |= ((xi1 & 0x10u) >> 4) << (j + QUANT_K_Q5_0/2);
     }
@@ -152,7 +177,7 @@ void quantize(uint dst_idx, uint src_idx)
         const uint xi0 = uint(x0 + 0.5);
         const uint xi1 = uint(x1 + 0.5);
 
-        data_q[dst_idx].qs[j]  = uint8_t((xi0 & 0xf) | ((xi1 & 0xf) << 4));
+        store_qs(dst_idx, j, (xi0 & 0xf) | ((xi1 & 0xf) << 4));
         qh |= ((xi0 & 0x10u) >> 4) << (j + 0);
         qh |= ((xi1 & 0x10u) >> 4) << (j + QUANT_K_Q5_1/2);
     }
@@ -178,7 +203,7 @@ void quantize(uint dst_idx, uint src_idx)
     [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
         const float x0 = float(data_s[src_idx + j])*id;
 
-        data_q[dst_idx].qs[j] = int8_t(round(x0));
+        store_qs(dst_idx, j, uint(int(round(x0))) & 0xFF);
     }
 }
 #endif
@@ -233,7 +258,7 @@ void quantize(uint dst_idx, uint src_idx)
         const uint q1 = quantize_q2_0(float(data_s[src_idx + 4*j + 1]) * id);
         const uint q2 = quantize_q2_0(float(data_s[src_idx + 4*j + 2]) * id);
         const uint q3 = quantize_q2_0(float(data_s[src_idx + 4*j + 3]) * id);
-        data_q[dst_idx].qs[j] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
+        store_qs(dst_idx, j, q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
     }
 }
 #endif
@@ -272,7 +297,7 @@ void quantize(uint dst_idx, uint src_idx)
         const float x1 = float(data_s[src_idx + QUANT_K_IQ4_NL/2 + j])*id;
         const uint xi0 = best_index(x0);
         const uint xi1 = best_index(x1);
-        data_q[dst_idx].qs[j] = uint8_t(xi0 | (xi1 << 4));
+        store_qs(dst_idx, j, xi0 | (xi1 << 4));
         const float v0 = kvalues_iq4nl[xi0];
         const float v1 = kvalues_iq4nl[xi1];
         const float w0 = float(data_s[src_idx + 0                + j])*float(data_s[src_idx + 0                + j]);
