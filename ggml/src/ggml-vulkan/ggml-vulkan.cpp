@@ -5621,6 +5621,13 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
 
         device->fp16 = device->fp16 && vk12_features.shaderFloat16;
+        device->storage_buffer_8bit = vk12_features.storageBuffer8BitAccess;
+        if (!device->storage_buffer_8bit) {
+            // the q8_1 shaders load single bytes
+            device->integer_dot_product = false;
+            device->integer_dot_signed = false;
+            device->integer_dot_mixed = false;
+        }
 
 #if defined(VK_KHR_shader_bfloat16)
         device->bf16 = bfloat16_support && bfloat16_features.shaderBFloat16Type;
@@ -9988,7 +9995,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    // the dequant shaders load single bytes
+    const bool use_dequant_kv = ((k_quant && v_quant && ctx->device->storage_buffer_8bit) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -18150,6 +18158,57 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
     return ggml_backend_vk_init(ctx->device);
 }
 
+// the mul_mat shaders of these types only load 16-bit or 32-bit words from the weights
+static bool ggml_vk_mul_mat_type_loads_words(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_NL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// true if a shader for this op loads or stores single bytes in a storage buffer
+static bool ggml_vk_op_needs_8bit_storage(const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:
+            if (ggml_vk_tensor_is_repacked(src0)) {
+                return false;
+            }
+            if (!ggml_vk_mul_mat_type_loads_words(src0->type) || ggml_is_quantized(src1->type)) {
+                return true;
+            }
+            // mul_mm has no quant x f16 shader, it needs the byte dequant shaders if src1 is not contiguous f32
+            return ggml_is_quantized(src0->type) && (src1->type != GGML_TYPE_F32 || !ggml_vk_dim01_contiguous(src1)) &&
+                   !(op->op == GGML_OP_MUL_MAT && op->ne[1] == 1);
+        case GGML_OP_GET_ROWS:
+            return ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3;
+        case GGML_OP_SET_ROWS:
+            return ggml_is_quantized(op->type);
+        case GGML_OP_CONT:
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+            return src0->type != op->type && (ggml_is_quantized(op->type) || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q2_0);
+        case GGML_OP_CONCAT:
+            return ggml_vk_concat_unit_size(op->type) == 1;
+        default:
+            return false;
+    }
+}
+
 static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
@@ -18172,6 +18231,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             ggml_nelements(src1) / src1->ne[0] > (int64_t)device->properties.limits.maxComputeWorkGroupCount[1]) {
             return false;
         }
+    }
+
+    if (!device->storage_buffer_8bit && ggml_vk_op_needs_8bit_storage(op)) {
+        return false;
     }
 
     const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&

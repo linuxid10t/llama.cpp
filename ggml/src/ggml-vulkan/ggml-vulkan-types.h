@@ -802,6 +802,8 @@ struct vk_device_struct {
     bool uniform_buffers {};
     // long dispatches are split in parts with dispatchBase, pipelines are created with eDispatchBase
     bool split_long_dispatches {};
+    // without it, shaders that load or store single bytes in buffers give wrong results
+    bool storage_buffer_8bit {};
     bool vulkan_memory_model;
     bool shader_clock;
 
