@@ -800,6 +800,8 @@ struct vk_device_struct {
     bool buffer_device_address;
     // device buffers can also be bound as uniform buffers
     bool uniform_buffers {};
+    // long dispatches are split in parts with dispatchBase, pipelines are created with eDispatchBase
+    bool split_long_dispatches {};
     bool vulkan_memory_model;
     bool shader_clock;
 

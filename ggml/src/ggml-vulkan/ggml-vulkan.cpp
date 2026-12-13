@@ -813,10 +813,15 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline_shader_create_info.setPNext(&pipeline_shader_stage_required_subgroup_size_create_info);
     }
 
+    vk::PipelineCreateFlags pipeline_create_flags {};
+    if (device->pipeline_executable_properties_support) {
+        pipeline_create_flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
+    }
+    if (device->split_long_dispatches) {
+        pipeline_create_flags |= vk::PipelineCreateFlagBits::eDispatchBase;
+    }
     vk::ComputePipelineCreateInfo compute_pipeline_create_info(
-        device->pipeline_executable_properties_support ?
-            vk::PipelineCreateFlagBits::eCaptureStatisticsKHR :
-            vk::PipelineCreateFlags{},
+        pipeline_create_flags,
         pipeline_shader_create_info,
         pipeline->layout);
 
@@ -835,6 +840,9 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipelineFlags2CreateInfo.flags = vk::PipelineCreateFlagBits2::e64BitIndexingEXT;
         if (device->pipeline_executable_properties_support) {
             pipelineFlags2CreateInfo.flags |= vk::PipelineCreateFlagBits2::eCaptureStatisticsKHR;
+        }
+        if (device->split_long_dispatches) {
+            pipelineFlags2CreateInfo.flags |= vk::PipelineCreateFlagBits2::eDispatchBase;
         }
         pipelineFlags2CreateInfo.setPNext(compute_pipeline_create_info.pNext);
         compute_pipeline_create_info.setPNext(&pipelineFlags2CreateInfo);
@@ -1302,6 +1310,10 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     uint32_t row_split_max_hsk = 64;
     if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN && !device->uma) {
         row_split_max_hsk = n_rows <= 8 ? 64 : 128;
+    }
+    // one row per thread was about 3x faster on Turnip for head sizes 80 to 192
+    if (device->driver_id == vk::DriverId::eMesaTurnip) {
+        row_split_max_hsk = UINT32_MAX;
     }
     result.row_split = (n_rows < 4 || hsk <= row_split_max_hsk) ? 1 : 4;
 
@@ -5253,6 +5265,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
+        // the msm kernel driver resets small Adreno GPUs when one submit runs too long
+        device->split_long_dispatches = device->driver_id == vk::DriverId::eMesaTurnip && device->properties.limits.maxComputeSharedMemorySize <= 16384;
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
@@ -7225,6 +7239,67 @@ static uint32_t ggml_vk_guess_stream_k_groups(
     return stream_k_groups;
 }
 
+// Submit the work recorded so far and continue the current node in a new context.
+// Use it inside long nodes: the msm kernel driver resets the GPU when one submit runs too long.
+static void ggml_vk_submit_mid_node(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    vk_context old = subctx;
+    ggml_vk_ctx_end(old);
+    for (auto & cpy : old->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    for (auto & mset : old->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+    old->in_memcpys.clear();
+    old->memsets.clear();
+    ggml_vk_submit(old, {});
+    ctx->submit_pending = true;
+
+    ctx->compute_ctx.reset();
+    subctx = ggml_vk_get_compute_ctx(ctx);
+    // host copies of the old context run after the new one is done
+    subctx->out_memcpys = std::move(old->out_memcpys);
+    // nodes recorded in the old context are submitted with the new one
+    for (auto & ref : ctx->tensor_ctxs) {
+        if (ref.lock() == old) {
+            ref = subctx;
+        }
+    }
+}
+
+// Dispatch in parts of about part_flops each, with a submit between parts, if the device needs it.
+// The shader must only use gl_WorkGroupID, not gl_NumWorkGroups: each part is a dispatchBase on a range of workgroups.
+template <typename T>
+static void ggml_vk_dispatch_pipeline_split(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline, std::initializer_list<vk::DescriptorBufferInfo> const & buffers, const T & pc, std::array<uint32_t, 3> elements, uint64_t flops, uint64_t part_flops) {
+    const std::array<uint32_t, 3> n_wg = { CEIL_DIV(elements[0], pipeline->wg_denoms[0]), CEIL_DIV(elements[1], pipeline->wg_denoms[1]), CEIL_DIV(elements[2], pipeline->wg_denoms[2]) };
+    const uint64_t total_wgs = (uint64_t)n_wg[0] * n_wg[1] * n_wg[2];
+    if (!ctx->device->split_long_dispatches || flops <= part_flops || total_wgs <= 1) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, buffers, pc, elements);
+        return;
+    }
+    const uint32_t part_wgs = (uint32_t)std::max<uint64_t>(1, total_wgs * part_flops / flops);
+    // split along x inside one (y, z) when a row of workgroups is too long, else take several rows of y
+    const uint32_t step_x = std::min(n_wg[0], part_wgs);
+    const uint32_t step_y = step_x < n_wg[0] ? 1 : std::min(n_wg[1], std::max(1u, part_wgs / n_wg[0]));
+    const uint32_t n_parts = CEIL_DIV(n_wg[0], step_x) * CEIL_DIV(n_wg[1], step_y) * n_wg[2];
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_parts - 1);
+    // only the graph compute context can be submitted in the middle of a node
+    const bool can_submit = !vk_instance.debug_utils_support && subctx == ctx->compute_ctx.lock();
+    bool first = true;
+    for (uint32_t z = 0; z < n_wg[2]; z++) {
+        for (uint32_t y = 0; y < n_wg[1]; y += step_y) {
+            for (uint32_t x = 0; x < n_wg[0]; x += step_x) {
+                if (!first && can_submit) {
+                    ggml_vk_submit_mid_node(ctx, subctx);
+                }
+                first = false;
+                const std::array<uint32_t, 3> part = { std::min(step_x, n_wg[0] - x) * pipeline->wg_denoms[0], std::min(step_y, n_wg[1] - y) * pipeline->wg_denoms[1], pipeline->wg_denoms[2] };
+                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, buffers, pc, part, { x, y, z });
+            }
+        }
+    }
+}
+
 void ggml_vk_matmul(
         ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline,
         vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer,
@@ -7299,7 +7374,8 @@ void ggml_vk_matmul(
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 };
                 init_pushconst_fastdiv(pc);
-                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
+                // about 0.1 s per part on Adreno 702
+                ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk }, pc, { m, n_chunk, groups_z }, 2ULL * m * n_chunk * k * groups_z, 50'000'000ULL);
                 base_work_group_z += groups_z;
             }
         }
@@ -8359,15 +8435,20 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             fusion_flags, base_work_group_y,
             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
         };
-        ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
-                                  {
-                                    d_X,
-                                    d_Y,
-                                    d_D,
-                                    d_F0,
-                                    d_F1,
-                                  },
-                                  pc, { groups_x, groups_y, groups_z });
+        if (groups_z == 1) {
+            // the shaders use gl_NumWorkGroups.x only when groups_z > 1
+            ggml_vk_dispatch_pipeline_split(ctx, subctx, dmmv, { d_X, d_Y, d_D, d_F0, d_F1 }, pc, { groups_x, groups_y, 1 }, 2ULL * ne00 * ne01 * ne11 * groups_y, 50'000'000ULL);
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                                      {
+                                        d_X,
+                                        d_Y,
+                                        d_D,
+                                        d_F0,
+                                        d_F1,
+                                      },
+                                      pc, { groups_x, groups_y, groups_z });
+        }
         base_work_group_y += groups_y;
     }
 
@@ -8826,34 +8907,6 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
-}
-
-// Submit the work recorded so far and continue the current node in a new context.
-// Use it inside long nodes: the msm kernel driver resets the GPU when one submit runs too long.
-static void ggml_vk_submit_mid_node(ggml_backend_vk_context * ctx, vk_context & subctx) {
-    vk_context old = subctx;
-    ggml_vk_ctx_end(old);
-    for (auto & cpy : old->in_memcpys) {
-        memcpy(cpy.dst, cpy.src, cpy.n);
-    }
-    for (auto & mset : old->memsets) {
-        memset(mset.dst, mset.val, mset.n);
-    }
-    old->in_memcpys.clear();
-    old->memsets.clear();
-    ggml_vk_submit(old, {});
-    ctx->submit_pending = true;
-
-    ctx->compute_ctx.reset();
-    subctx = ggml_vk_get_compute_ctx(ctx);
-    // host copies of the old context run after the new one is done
-    subctx->out_memcpys = std::move(old->out_memcpys);
-    // nodes recorded in the old context are submitted with the new one
-    for (auto & ref : ctx->tensor_ctxs) {
-        if (ref.lock() == old) {
-            ref = subctx;
-        }
-    }
 }
 
 static void ggml_vk_mul_mat_repacked(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -10458,6 +10511,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                               mask_n_head_log2, m0, m1,
                                               gqa_ratio, split_kv, split_k };
 
+    const uint64_t fa_flops = 2ULL * neq1 * KV * (HSK + HSV) * neq2 * neq3;
+    // Adreno 702 runs FA at 0.15 to 1.2 GFLOPS, so a part takes 20 to 170 ms
+    const uint64_t fa_part_flops = 25'000'000ULL;
+
     if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
         uint32_t head_stride_k = uint32_t((compact_kv ? nbk2_eff : nbk2) / ggml_type_size(k->type));
@@ -10541,9 +10598,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, indices_buf, bias_buf, bias_idxs_buf},
-                                    pc, { dispatch_x, workgroups_y, workgroups_z });
+                                    pc, { dispatch_x, workgroups_y, workgroups_z }, fa_flops, fa_part_flops);
 
         ggml_vk_sync_buffers(ctx, subctx);
         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
@@ -10556,9 +10613,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
         }
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, indices_buf, bias_buf, bias_idxs_buf},
-                                    pc, { workgroups_x, workgroups_y, workgroups_z });
+                                    pc, { workgroups_x, workgroups_y, workgroups_z }, fa_flops, fa_part_flops);
     }
 
     if (use_dequant_kv) {
