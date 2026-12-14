@@ -18,7 +18,9 @@ void main() {
     const float eps = p.param1;
 
     const uint tid = gl_LocalInvocationID.x;
-    const uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.z * gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+    // set when the dispatch is split, gl_NumWorkGroups is then only the size of the part
+    const uvec2 n_wg = p.param2 != 0.0 ? uvec2(p.param2, p.param3) : gl_NumWorkGroups.xy;
+    const uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * n_wg.x + gl_WorkGroupID.z * n_wg.x * n_wg.y;
     if (group >= p.KY) {
         return;
     }

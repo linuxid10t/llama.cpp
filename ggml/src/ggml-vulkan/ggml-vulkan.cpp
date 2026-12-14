@@ -5660,7 +5660,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         // Disable BDA on MoltenVK due to https://github.com/KhronosGroup/MoltenVK/issues/2876
         device->buffer_device_address = vk12_features.bufferDeviceAddress && device->driver_id != vk::DriverId::eMoltenvk;
         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
-        device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
+        // the clock read of Turnip makes a page fault on small Adreno GPUs
+        device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock && !device->split_long_dispatches;
 
         if (device->subgroup_size_control) {
             device->subgroup_min_size = subgroup_size_control_props.minSubgroupSize;
@@ -7274,8 +7275,20 @@ static void ggml_vk_submit_mid_node(ggml_backend_vk_context * ctx, vk_context & 
     }
 }
 
+// only the graph compute context can be submitted in the middle of a node
+static bool ggml_vk_can_submit_mid_node(ggml_backend_vk_context * ctx, const vk_context & subctx) {
+    return !vk_instance.debug_utils_support && subctx == ctx->compute_ctx.lock();
+}
+
+// Use it between the passes of a node with many dispatches.
+static void ggml_vk_submit_pass(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    if (ctx->device->split_long_dispatches && ggml_vk_can_submit_mid_node(ctx, subctx)) {
+        ggml_vk_submit_mid_node(ctx, subctx);
+    }
+}
+
 // Dispatch in parts of about part_flops each, with a submit between parts, if the device needs it.
-// The shader must only use gl_WorkGroupID, not gl_NumWorkGroups: each part is a dispatchBase on a range of workgroups.
+// Each part is a dispatchBase on a range of workgroups: gl_WorkGroupID is as without the split, but gl_NumWorkGroups is the size of the part.
 template <typename T>
 static void ggml_vk_dispatch_pipeline_split(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline & pipeline, std::initializer_list<vk::DescriptorBufferInfo> const & buffers, const T & pc, std::array<uint32_t, 3> elements, uint64_t flops, uint64_t part_flops) {
     const std::array<uint32_t, 3> n_wg = { CEIL_DIV(elements[0], pipeline->wg_denoms[0]), CEIL_DIV(elements[1], pipeline->wg_denoms[1]), CEIL_DIV(elements[2], pipeline->wg_denoms[2]) };
@@ -7288,19 +7301,19 @@ static void ggml_vk_dispatch_pipeline_split(ggml_backend_vk_context * ctx, vk_co
     // split along x inside one (y, z) when a row of workgroups is too long, else take several rows of y
     const uint32_t step_x = std::min(n_wg[0], part_wgs);
     const uint32_t step_y = step_x < n_wg[0] ? 1 : std::min(n_wg[1], std::max(1u, part_wgs / n_wg[0]));
-    const uint32_t n_parts = CEIL_DIV(n_wg[0], step_x) * CEIL_DIV(n_wg[1], step_y) * n_wg[2];
+    const uint32_t step_z = step_x < n_wg[0] || step_y < n_wg[1] ? 1 : std::min(n_wg[2], std::max(1u, part_wgs / (n_wg[0] * n_wg[1])));
+    const uint32_t n_parts = CEIL_DIV(n_wg[0], step_x) * CEIL_DIV(n_wg[1], step_y) * CEIL_DIV(n_wg[2], step_z);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, n_parts - 1);
-    // only the graph compute context can be submitted in the middle of a node
-    const bool can_submit = !vk_instance.debug_utils_support && subctx == ctx->compute_ctx.lock();
+    const bool can_submit = ggml_vk_can_submit_mid_node(ctx, subctx);
     bool first = true;
-    for (uint32_t z = 0; z < n_wg[2]; z++) {
+    for (uint32_t z = 0; z < n_wg[2]; z += step_z) {
         for (uint32_t y = 0; y < n_wg[1]; y += step_y) {
             for (uint32_t x = 0; x < n_wg[0]; x += step_x) {
                 if (!first && can_submit) {
                     ggml_vk_submit_mid_node(ctx, subctx);
                 }
                 first = false;
-                const std::array<uint32_t, 3> part = { std::min(step_x, n_wg[0] - x) * pipeline->wg_denoms[0], std::min(step_y, n_wg[1] - y) * pipeline->wg_denoms[1], pipeline->wg_denoms[2] };
+                const std::array<uint32_t, 3> part = { std::min(step_x, n_wg[0] - x) * pipeline->wg_denoms[0], std::min(step_y, n_wg[1] - y) * pipeline->wg_denoms[1], std::min(step_z, n_wg[2] - z) * pipeline->wg_denoms[2] };
                 ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, buffers, pc, part, { x, y, z });
             }
         }
@@ -7530,7 +7543,12 @@ static void ggml_vk_matmul_id(
                                               nei0, nei1, nbi1, ne11, n_as, row_ids_offset };
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf }, pc, elements);
+    if (elements[2] == 1) {
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf }, pc, elements, 2ULL * m * k * elements[1], 50'000'000ULL);
+    } else {
+        // the shader uses gl_NumWorkGroups
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf }, pc, elements);
+    }
 }
 
 bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
@@ -9682,16 +9700,12 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             fusion_flags,
             (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
         };
-        ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
-            {
-                d_X,
-                d_Y,
-                d_D,
-                d_F0,
-                d_F1,
-                d_ids,
-            },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+        if (groups_z == 1) {
+            ggml_vk_dispatch_pipeline_split(ctx, subctx, dmmv, { d_X, d_Y, d_D, d_F0, d_F1, d_ids }, pc, { groups_x, (uint32_t)nei0, 1 }, 2ULL * ne00 * ne01 * nei0, 50'000'000ULL);
+        } else {
+            // the shader uses gl_NumWorkGroups
+            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv, { d_X, d_Y, d_D, d_F0, d_F1, d_ids }, pc, { groups_x, (uint32_t)nei0, groups_z });
+        }
     }
 
     if (x_non_contig) {
@@ -10666,6 +10680,9 @@ static vk_conv_shapes ggml_vk_conv_base_shape(ggml_backend_vk_context * ctx, uin
     }
 }
 
+// flops of one part of a split convolution, see ggml_vk_dispatch_pipeline_split
+static constexpr uint64_t VK_CONV_PART_FLOPS = 10'000'000;
+
 // On coopmat2, use split-K to fill the GPU while keeping larger tiles.
 static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, const ggml_tensor * kernel, const ggml_tensor * dst, uint32_t & split_k) {
     split_k = 1;
@@ -10682,6 +10699,24 @@ static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, c
         crs = (uint64_t)kernel->ne[0] * kernel->ne[1] * kernel->ne[2];
     }
     const vk_conv_shapes fallback = ggml_vk_conv_base_shape(ctx, K, NPQ);
+    const auto & limits = ctx->device->properties.limits;
+    auto can_split_k = [&](vk_conv_shapes s, uint64_t splits) {
+        const uint64_t ne = ggml_nelements(dst);
+        const uint64_t bytes = ggml_nbytes(dst);
+        return ne != 0 && ggml_is_contiguous(dst) && get_misalign_bytes(ctx, dst) == 0 &&
+               CEIL_DIV(ne, ctx->device->pipeline_matmul_split_k_reduce->wg_denoms[0]) <= limits.maxComputeWorkGroupCount[0] &&
+               splits <= limits.maxStorageBufferRange / bytes &&
+               splits <= limits.maxComputeWorkGroupCount[0] / CEIL_DIV(K, vk_conv_block_sizes[s].K);
+    };
+    if (ctx->device->split_long_dispatches) {
+        // one workgroup must not be longer than one part of the dispatch
+        const uint64_t wg_crs = dst->op == GGML_OP_CONV_TRANSPOSE_2D ? (uint64_t)kernel->ne[0] * kernel->ne[1] * kernel->ne[3] : crs;
+        const uint64_t splits = CEIL_DIV(2 * wg_crs * vk_conv_block_sizes[fallback].K * vk_conv_block_sizes[fallback].NPQ, VK_CONV_PART_FLOPS);
+        if (splits > 1 && can_split_k(fallback, splits)) {
+            split_k = (uint32_t)splits;
+        }
+        return fallback;
+    }
     const uint32_t shader_core_count = ctx->device->shader_core_count;
     if (!ctx->device->coopmat2 || shader_core_count == 0 || K == 0 || NPQ == 0) {
         return fallback;
@@ -10689,7 +10724,6 @@ static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, c
     auto n_tiles = [&](vk_conv_shapes s) {
         return (uint64_t)CEIL_DIV(K, vk_conv_block_sizes[s].K) * CEIL_DIV(NPQ, vk_conv_block_sizes[s].NPQ);
     };
-    const auto & limits = ctx->device->properties.limits;
     // Slowdowns were observed on DGX Spark with drivers older than R615.
     const bool driver_supported = ctx->device->driver_id != vk::DriverId::eNvidiaProprietary ||
                                   (ctx->device->properties.driverVersion >> 22) >= 615;
@@ -10726,11 +10760,7 @@ static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, c
         }
     }
 
-    if (!ggml_is_contiguous(dst) || get_misalign_bytes(ctx, dst) != 0) {
-        return fallback;
-    }
     const auto & block = vk_conv_block_sizes[shape];
-    const uint32_t channel_tiles = CEIL_DIV(K, block.K);
     // Use power-of-two splits to give each core at least one workgroup.
     uint64_t splits = 1;
     while (n_tiles(shape) * splits < shader_core_count) {
@@ -10742,11 +10772,7 @@ static vk_conv_shapes ggml_vk_conv_select_shape(ggml_backend_vk_context * ctx, c
     if (crs * operand_bytes < splits * scratch_bytes) {
         return fallback;
     }
-    const uint64_t ne = ggml_nelements(dst);
-    const uint64_t bytes = ggml_nbytes(dst);
-    if (ne == 0 || CEIL_DIV(ne, ctx->device->pipeline_matmul_split_k_reduce->wg_denoms[0]) > limits.maxComputeWorkGroupCount[0] ||
-        splits > limits.maxStorageBufferRange / bytes ||
-        splits > limits.maxComputeWorkGroupCount[0] / channel_tiles) {
+    if (!can_split_k(shape, splits)) {
         return fallback;
     }
     split_k = (uint32_t)splits;
@@ -12091,6 +12117,72 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         break;
     }
 
+    // 0: no split
+    uint64_t cost = 0;
+    uint64_t part_cost = 1;
+    if (ctx->device->split_long_dispatches) {
+        switch (op) {
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_DUP:
+            if constexpr (std::is_same_v<PC, vk_op_unary_push_constants>) {
+                cost = ggml_nelements(dst);
+                part_cost = 2'000'000;
+                const bool transpose_02 = pipeline == ctx->device->pipeline_cpy_transpose_02_32 || pipeline == ctx->device->pipeline_cpy_transpose_02_16;
+                if (transpose_02 || pipeline == ctx->device->pipeline_cpy_transpose_32 || pipeline == ctx->device->pipeline_cpy_transpose_16) {
+                    pc.param1 = (float)elements[0];
+                    pc.param2 = (float)elements[1];
+                    pc.param3 = (float)elements[2];
+                    // narrow tensors leave most of each 32x32 tile empty, elements can be less than the tile count
+                    const int tile_dim = transpose_02 ? 2 : 1;
+                    cost = 1024ULL * CEIL_DIV(dst->ne[0], 32) * CEIL_DIV(dst->ne[tile_dim], 32) * dst->ne[3 - tile_dim] * dst->ne[3];
+                }
+            }
+            break;
+        case GGML_OP_GET_ROWS:
+            if constexpr (std::is_same_v<PC, vk_op_binary_push_constants>) {
+                pc.param1 = (float)elements[1];
+                pc.param2 = (float)elements[2];
+                // each workgroup runs 512 invocations, also for shorter rows
+                cost = (uint64_t)ROUNDUP_POW2(src0->ne[0], 512) * ggml_nelements(src1);
+                part_cost = 8'000'000;
+            }
+            break;
+        case GGML_OP_GROUP_NORM:
+            if constexpr (std::is_same_v<PC, vk_op_push_constants>) {
+                pc.param2 = (float)elements[0];
+                pc.param3 = (float)elements[1];
+                cost = (uint64_t)ROUNDUP_POW2(pc.KX, 512) * pc.KY;
+                part_cost = 250'000;
+            }
+            break;
+        case GGML_OP_NORM:
+        case GGML_OP_L2_NORM:
+            cost = (uint64_t)ROUNDUP_POW2(src0->ne[0], 512) * ggml_nrows(src0);
+            part_cost = 250'000;
+            break;
+        case GGML_OP_CONV_2D:
+        case GGML_OP_CONV_TRANSPOSE_2D:
+        case GGML_OP_CONV_3D:
+            {
+                // every workgroup loads and multiplies full blocks, also when they are mostly padding
+                const auto & block = vk_conv_block_sizes[ggml_vk_conv_select_shape(ctx, src0, dst, split_k)];
+                const uint64_t n_wg = (uint64_t)CEIL_DIV(elements[0], pipeline->wg_denoms[0]) * elements[1] * elements[2];
+                uint64_t crs = ggml_nelements(src0);
+                if constexpr (std::is_same_v<PC, vk_op_conv2d_push_constants>) {
+                    crs /= pc.Cout;
+                } else if constexpr (std::is_same_v<PC, vk_op_conv3d_push_constants>) {
+                    crs /= pc.OC;
+                }
+                cost = 2 * n_wg * block.K * block.NPQ * ROUNDUP_POW2(crs, 16) / split_k;
+                part_cost = VK_CONV_PART_FLOPS;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
     if constexpr (std::is_same_v<PC, vk_op_conv3d_push_constants> || std::is_same_v<PC, vk_op_conv2d_push_constants>) {
         vk_conv_halo_params hp;
         if (ggml_vk_conv_halo_params(ctx, src0, src1, dst, hp)) {
@@ -12178,10 +12270,10 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             vk_subbuffer scratch = { ctx->prealloc_split_k, 0, scratch_size };
             pc.dst_offset = 0;
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
-            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, scratch }, pc, elements);
+            ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, scratch }, pc, elements, cost, part_cost);
             ggml_vk_sync_buffers(ctx, subctx);
             const std::array<uint32_t, 2> reduce_pc = { ne, split_k };
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_matmul_split_k_reduce, { scratch, dst_buf }, reduce_pc, { ne, 1, 1 });
+            ggml_vk_dispatch_pipeline_split(ctx, subctx, ctx->device->pipeline_matmul_split_k_reduce, { scratch, dst_buf }, reduce_pc, { ne, 1, 1 }, (uint64_t)ne * split_k, 2'000'000ULL);
             ctx->prealloc_split_k_need_sync = true;
             return;
         }
@@ -12192,45 +12284,45 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         if (ctx->do_add_rms_partials) {
             a_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_add_rms_partials, ctx->prealloc_size_add_rms_partials_offset);
         }
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            { src0_buf, src1_buf, dst_buf, a_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
+            { src0_buf, src1_buf, dst_buf, a_buf }, pc, elements, cost, part_cost);
     } else if (op == GGML_OP_GLU) {
         // Empty src1 is possible in glu, but the shader needs a buffer
         vk_subbuffer subbuf1 = use_src1 ? src1_buf : src0_buf;
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc, elements, cost, part_cost);
     } else if (op == GGML_OP_SOFT_MAX) {
         // Empty src1 and src2 is possible in soft_max, but the shader needs a buffer
         vk_subbuffer subbuf1 = use_src1 ? src1_buf : src0_buf;
         vk_subbuffer subbuf2 = use_src2 ? src2_buf : src0_buf;
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, subbuf2, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, subbuf1, subbuf2, dst_buf }, pc, elements, cost, part_cost);
     } else if (op == GGML_OP_ROPE || op == GGML_OP_ROPE_BACK) {
         // Empty src2 and src3 is possible in rope, but the shader needs a buffer
         vk_subbuffer subbuf2 = use_src2 ? src2_buf : src0_buf;
         vk_subbuffer subbuf3 = use_src3 ? src3_buf : src0_buf;
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, subbuf2, dst_buf, subbuf3 }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, subbuf2, dst_buf, subbuf3 }, pc, elements, cost, part_cost);
     } else if (op == GGML_OP_IM2COL || op == GGML_OP_IM2COL_3D) {
         if (ctx->device->shader_int64 && ctx->device->buffer_device_address) {
             // buffer device address path doesn't use dst buffer
             dst_buf.size = 1;
         }
         // im2col uses only src1 and dst buffers
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src1_buf, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src1_buf, dst_buf }, pc, elements, cost, part_cost);
     } else if (op == GGML_OP_COUNT_EQUAL) {
         // count_equal assumes that destination buffer is initialized with zeroes
         ggml_vk_buffer_memset_async(subctx, dst_buf.buffer, dst_buf.offset, 0, dst_buf.size);
         ggml_vk_sync_buffers(ctx, subctx);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements, cost, part_cost);
     } else if (op == GGML_OP_OPT_STEP_SGD) {
         // OPT_STEP_SGD works on src0, it does not need dst
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf }, pc, elements, cost, part_cost);
     } else if (use_src3) {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf, src3_buf, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf, src3_buf, dst_buf }, pc, elements, cost, part_cost);
     } else if (use_src2) {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, src2_buf, dst_buf }, pc, elements, cost, part_cost);
     } else if (use_src1) {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, src1_buf, dst_buf }, pc, elements, cost, part_cost);
     } else {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, dst_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, dst_buf }, pc, elements, cost, part_cost);
     }
 }
 
@@ -12562,9 +12654,10 @@ static void ggml_vk_op_f32_wkv(ggml_backend_vk_context * ctx, vk_context& subctx
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
             pc, elements);
     } else if (version == 7) {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        const uint64_t head_size = pc.C / pc.H;
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], src_buf[6], dst_buf},
-            pc, elements);
+            pc, elements, head_size * head_size * pc.H * pc.T, 60'000ULL);
     } else {
         // shouldn't happen
         GGML_ASSERT(false);
@@ -12832,11 +12925,16 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf},
             pc, groups);
-    } else {
+    } else if (use_cm) {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
              src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
             pc, groups);
+    } else {
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
+            {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
+             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
+            pc, groups, (uint64_t)S_v * S_v * H * n_seqs * (n_tokens + pc.n_pend), 150'000ULL);
     }
     if (use_v128) {
         ctx->prealloc_x_need_sync = true;
@@ -12923,9 +13021,9 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
         elements = { CEIL_DIV(n_head * head_dim, num_subgroups), n_seq, 1 };
     }
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+    ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
         {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], src_buf[6], dst_buf},
-        pc, elements);
+        pc, elements, (uint64_t)d_state * head_dim * n_head * n_tok * n_seq, 2'500'000ULL);
 }
 
 void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -13840,7 +13938,7 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     uint32_t ncols_pad_log2 = (uint32_t)ceilf(log2f(float(ncols)));
     uint32_t ncolsp2 = 1 << ncols_pad_log2;
 
-    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, op_params[0], 0, 0, 0, 0, };
+    vk_op_argsort_push_constants pc { ncols, ncolsp2, ncols_pad_log2, nrows, op_params[0], 0, 0, 0, 0, 0, };
 
     // Pick the largest workgroup size <= ncolsp2
     uint32_t pipeline_idx = std::min(ncols_pad_log2, num_argsort_pipelines - 1);
@@ -13877,6 +13975,9 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     elements[0] = ncolsp2;
     elements[1] = std::min((uint32_t)ggml_nrows(src0), ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     elements[2] = 1;
+    pc.row_stride = elements[1];
+
+    const uint64_t cost = (uint64_t)ncolsp2 * nrows;
 
     // First dispatch initializes tmp_idx and does the first N passes where
     // there is only communication between threads in the same workgroup.
@@ -13887,13 +13988,14 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
         pc2.inner_start = 0;
         pc2.inner_end = 100;
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc2, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc2, elements, cost, 50'000ULL);
     }
     if (!use_small) {
         ggml_vk_sync_buffers(ctx, subctx);
         // Loop over outer/inner passes, synchronizing between each pass.
         for (uint32_t outer = max_wg_log2; outer < ncols_pad_log2; ++outer) {
             for (uint32_t inner = 0; inner < outer + 1; ++inner) {
+                ggml_vk_submit_pass(ctx, subctx);
                 vk_op_argsort_push_constants pc2 = pc;
                 pc2.outer_start = outer;
                 pc2.outer_end = outer + 1;
@@ -13911,7 +14013,7 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
                     pipeline = ctx->device->pipeline_argsort_large_f32[pipeline_idx - 2];
                 }
                 ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc2, elements);
+                ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc2, elements, cost, 50'000ULL);
                 ggml_vk_sync_buffers(ctx, subctx);
             }
         }
@@ -13934,22 +14036,23 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
             ggml_vk_sync_buffers(ctx, subctx);
         }
 
-        vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0 };
+        vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0, 0 };
         std::array<uint32_t, 3> elements {
             pipeline->wg_denoms[0],
             std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
             1,
         };
+        pc.row_stride = elements[1];
         // the non-QSA path only uses bindings 0/1; bind valid buffers for the unused QSA slots
         vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0);
         vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            { src0_buf, dst_buf, src0_buf, src0_buf, src0_buf }, pc, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
+            { src0_buf, dst_buf, src0_buf, src0_buf, src0_buf }, pc, elements, (uint64_t)ncols * nrows, 50'000ULL);
         return;
     }
 
-    vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0 };
+    vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0, 0 };
 
     if (ctx->prealloc_x_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
@@ -13958,6 +14061,7 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     std::array<uint32_t, 3> elements;
     elements[1] = std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     elements[2] = 1;
+    pc.row_stride = elements[1];
 
     uint32_t num_elements = ncols;
 
@@ -14041,11 +14145,12 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         elements[0] = num_elements;
 
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc2, elements);
+        ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline, { src_buf, dst_buf }, pc2, elements, (uint64_t)num_elements * nrows, 50'000ULL);
         num_elements = num_dst_elements;
         dbl_buf_index ^= 1;
         if (num_elements > k) {
             ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_submit_pass(ctx, subctx);
         }
         done_one_iter = true;
     }
@@ -14086,18 +14191,19 @@ void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const g
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    vk_op_topk_radix_push_constants pc { n_kv, width, nrows, n_tps, n_blocks, n_stream };
+    vk_op_topk_radix_push_constants pc { n_kv, width, nrows, n_tps, n_blocks, n_stream, 0 };
     std::array<uint32_t, 3> elements {
         pipeline->wg_denoms[0],
         std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
         1,
     };
+    pc.row_stride = elements[1];
     vk_subbuffer scratch_buf { ctx->prealloc_x, 0, ctx->prealloc_x->size };
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+    ggml_vk_dispatch_pipeline_split(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, scores), ggml_vk_tensor_subbuffer(ctx, top_k),
           ggml_vk_tensor_subbuffer(ctx, cell_blk), ggml_vk_tensor_subbuffer(ctx, mask),
-          scratch_buf }, pc, elements);
+          scratch_buf }, pc, elements, (uint64_t)n_kv * nrows, 50'000ULL);
     ctx->prealloc_x_need_sync = true;
 }
 

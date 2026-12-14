@@ -22,6 +22,7 @@ layout (push_constant) uniform parameter {
     uint outer_end;
     uint inner_start;
     uint inner_end;
+    uint row_stride;
 } p;
 
 shared ivec2 dst_row[BLOCK_SIZE];
@@ -80,13 +81,13 @@ void main() {
         uint row = gl_WorkGroupID.y;
         while (row < p.nrows) {
             argsort(false, row);
-            row += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+            row += p.row_stride;
         }
     } else {
         uint row = gl_WorkGroupID.y;
         while (row < p.nrows) {
             argsort(true, row);
-            row += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+            row += p.row_stride;
         }
     }
 }

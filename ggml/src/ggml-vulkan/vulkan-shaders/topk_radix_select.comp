@@ -32,6 +32,7 @@ layout (push_constant) uniform parameter {
     uint n_tps;    // QSA only
     uint n_blocks; // QSA only
     uint n_stream; // QSA only
+    uint row_stride;
 } p;
 
 #define RADIX_BITS 8
@@ -257,7 +258,7 @@ void topk(const uint row) {
 }
 
 void main() {
-    for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
+    for (uint row = gl_WorkGroupID.y; row < p.nrows; row += p.row_stride) {
         topk(row);
     }
 }

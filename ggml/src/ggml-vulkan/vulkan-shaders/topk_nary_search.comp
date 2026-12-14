@@ -29,6 +29,7 @@ layout (push_constant) uniform parameter {
     uint nrows;
     uint first_pass;
     uint last_pass;
+    uint row_stride;
 } p;
 
 // pairs of (gid, value)
@@ -255,6 +256,6 @@ void main() {
     uint row = gl_WorkGroupID.y;
     while (row < p.nrows) {
         topk(row);
-        row += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+        row += p.row_stride;
     }
 }

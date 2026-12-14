@@ -648,6 +648,7 @@ struct vk_op_argsort_push_constants {
     uint32_t outer_end;
     uint32_t inner_start;
     uint32_t inner_end;
+    uint32_t row_stride;
 };
 
 struct vk_op_topk_push_constants {
@@ -658,6 +659,7 @@ struct vk_op_topk_push_constants {
     uint32_t nrows;
     uint32_t first_pass;
     uint32_t last_pass;
+    uint32_t row_stride;
 };
 
 struct vk_op_topk_radix_push_constants {
@@ -667,6 +669,7 @@ struct vk_op_topk_radix_push_constants {
     uint32_t n_tps;    // QSA only
     uint32_t n_blocks; // QSA only
     uint32_t n_stream; // QSA only
+    uint32_t row_stride;
 };
 
 struct vk_op_im2col_push_constants {

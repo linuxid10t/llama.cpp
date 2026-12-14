@@ -53,10 +53,12 @@ void iter(uvec3 wg_id) {
 void main() {
     uint z = gl_WorkGroupID.z;
     uint y = gl_WorkGroupID.y;
+    // the total workgroup count is in the params when the dispatch is split in parts
+    const uvec3 n_wg = p.param1 != 0.0 ? uvec3(p.param1, p.param2, p.param3) : gl_NumWorkGroups;
     bool need_barrier = false;
-    for (uint z = gl_WorkGroupID.z; z < p.ne12 * p.ne13; z += gl_NumWorkGroups.z) {
-        for (uint y = gl_WorkGroupID.y; y < CEIL_DIV(p.ne11, TILE_DIM); y += gl_NumWorkGroups.y) {
-            for (uint x = gl_WorkGroupID.x; x < CEIL_DIV(p.ne10, TILE_DIM); x += gl_NumWorkGroups.x) {
+    for (uint z = gl_WorkGroupID.z; z < p.ne12 * p.ne13; z += n_wg.z) {
+        for (uint y = gl_WorkGroupID.y; y < CEIL_DIV(p.ne11, TILE_DIM); y += n_wg.y) {
+            for (uint x = gl_WorkGroupID.x; x < CEIL_DIV(p.ne10, TILE_DIM); x += n_wg.x) {
                 if (need_barrier) {
                     barrier();
                 }

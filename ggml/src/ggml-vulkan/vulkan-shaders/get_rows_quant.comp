@@ -19,6 +19,9 @@ void main() {
         return;
     }
 
+    // the total workgroup count is in the params when the dispatch is split in parts
+    const uvec2 n_wg = p.param1 != 0.0 ? uvec2(p.param1, p.param2) : gl_NumWorkGroups.yz;
+
     uint gid_z = gl_GlobalInvocationID.z;
     while (gid_z < p.ne11 * p.ne12) {
         uint gid_y = gl_GlobalInvocationID.y;
@@ -44,8 +47,8 @@ void main() {
             data_d[d_offset + iybs + iqs           ] = D_TYPE(v.x);
             data_d[d_offset + iybs + iqs + y_offset] = D_TYPE(v.y);
 
-            gid_y += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+            gid_y += gl_WorkGroupSize.y * n_wg.x;
         }
-        gid_z += gl_WorkGroupSize.z * gl_NumWorkGroups.z;
+        gid_z += gl_WorkGroupSize.z * n_wg.y;
     }
 }
