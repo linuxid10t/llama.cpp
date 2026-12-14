@@ -114,17 +114,14 @@ void topk(const uint row) {
             }
             [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
                 const uint key = keys[u];
-                if (i0 + u * BLOCK_SIZE < ncols && (key & hi_mask) == prefix_hi) {
-                    const uint b = (key >> uint(shift)) & (RADIX_SIZE - 1);
-                    if (b != run_b) {
-                        if (run_n != 0) {
-                            atomicAdd(histo[run_b], run_n);
-                        }
-                        run_b = b;
-                        run_n = 0;
-                    }
-                    run_n++;
+                const bool counted = i0 + u * BLOCK_SIZE < ncols && (key & hi_mask) == prefix_hi;
+                const uint b = counted ? (key >> uint(shift)) & (RADIX_SIZE - 1) : run_b;
+                // no nested branches here: Turnip counts too much in them
+                if (b != run_b && run_n != 0) {
+                    atomicAdd(histo[run_b], run_n);
                 }
+                run_n = (b != run_b ? 0u : run_n) + (counted ? 1u : 0u);
+                run_b = b;
             }
         }
         if (run_n != 0) {

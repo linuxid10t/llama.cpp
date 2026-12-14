@@ -63,12 +63,17 @@ layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
 
-#if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_CLUSTERED
+#define INVOCATION_ID gl_SubgroupInvocationID
+#else
+// the subgroups can be smaller than SUBGROUP_SIZE here, the pipeline does not require full subgroups
+#define INVOCATION_ID gl_LocalInvocationID.x
+
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
 
 // This does a reduction across groups of LANES_PER_COLUMN
 FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
-    const uint lane = gl_SubgroupInvocationID;
+    const uint lane = INVOCATION_ID;
     temp[lane] = partial;
     barrier();
     [[unroll]] for (uint s = LANES_PER_COLUMN / 2u; s > 0; s >>= 1u) {
@@ -116,8 +121,8 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
-    const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+    const uint lane = INVOCATION_ID % LANES_PER_COLUMN;
+    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (INVOCATION_ID / LANES_PER_COLUMN);
 
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
